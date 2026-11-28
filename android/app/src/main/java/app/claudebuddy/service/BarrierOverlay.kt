@@ -91,6 +91,12 @@ private class OverlayWindow(private val service: AccessibilityService, private v
         runCatching { wm.addView(v, lp()) }.onSuccess { view = v; owner = o }.onFailure { o.stop() }
     }
 
+    /** Перерисовать содержимое уже показанного окна (или показать). */
+    fun update(content: @Composable () -> Unit) {
+        val v = view ?: return show(content)
+        v.setContent(content)
+    }
+
     fun hide() {
         view?.let { runCatching { wm.removeView(it) } }
         owner?.stop(); view = null; owner = null
@@ -98,7 +104,7 @@ private class OverlayWindow(private val service: AccessibilityService, private v
 }
 
 /** Маленький значок во время листания: Claude + счётчик роликов (как в Inku). Не мешает касаниям. */
-class FloatingBubble(service: AccessibilityService, private val store: FeedStore) {
+class FloatingBubble(service: AccessibilityService, private val store: FeedStore, private val scope: kotlinx.coroutines.CoroutineScope) {
     private val window = OverlayWindow(service) {
         WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
@@ -110,9 +116,21 @@ class FloatingBubble(service: AccessibilityService, private val store: FeedStore
     }
     val isShowing get() = window.isShowing
 
-    fun show(countVideos: Boolean) = window.show {
-        val today by store.today.collectAsState()
-        val settings by store.settings.collectAsState(initial = app.claudebuddy.data.Settings())
+    // Окно поверх приложений само не перерисовывалось при новых значениях (оставалось «41/50» — счёт на момент
+    // показа и лимит по умолчанию), поэтому счётчик и лимит собираем здесь и перерисовываем окно явно.
+    private var job: kotlinx.coroutines.Job? = null
+
+    fun show(countVideos: Boolean) {
+        job?.cancel()
+        job = scope.launch {
+            kotlinx.coroutines.flow.combine(store.today, store.settings) { t, s -> t to s }.collect { (t, s) ->
+                window.update { Content(countVideos, t, s) }
+            }
+        }
+    }
+
+    @Composable
+    private fun Content(countVideos: Boolean, today: app.claudebuddy.data.Today, settings: app.claudebuddy.data.Settings) {
         val (value, limit) = if (countVideos) today.totalVideos.toInt() to settings.videoLimit else today.totalMinutes to settings.limitMinutes
         val near = value >= limit * 0.8
         Row(
@@ -126,7 +144,7 @@ class FloatingBubble(service: AccessibilityService, private val store: FeedStore
         }
     }
 
-    fun hide() = window.hide()
+    fun hide() { job?.cancel(); job = null; window.hide() }
 }
 
 /** Барьер после лимита: фон темнеет, появляется Claude. Выбор: выйти или остаться (с причиной). */

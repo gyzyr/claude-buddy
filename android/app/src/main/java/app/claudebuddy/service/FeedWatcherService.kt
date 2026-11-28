@@ -58,7 +58,7 @@ class FeedWatcherService : AccessibilityService() {
 
     override fun onServiceConnected() {
         store = FeedStore.get(this)
-        bubble = FloatingBubble(this, store)
+        bubble = FloatingBubble(this, store, scope)
         briefing = DailyBriefing(this, store)
         barrier = BarrierOverlay(
             this,
@@ -148,7 +148,10 @@ class FeedWatcherService : AccessibilityService() {
             val firstAfterSwipe = lastIndex == -1 && from > 0 && now - enteredAt > ENTRY_SETTLE_MS
             // стартовый ролик был перед этим — помечаем его виденным, чтобы возврат назад не считался
             if (firstAfterSwipe) seenIndices.add(from - 1)
-            if (seenIndices.add(from) && (lastIndex != -1 || firstAfterSwipe)) {
+            // считаем только листание вперёд: вернулся к ролику выше по ленте — он уже был, даже если зашёл с середины
+            val forward = from > (seenIndices.maxOrNull() ?: -1)
+            seenIndices.add(from)
+            if (forward && (lastIndex != -1 || firstAfterSwipe)) {
                 // пролистал дальше присланного рилса — это уже обычная лента
                 if (sharedMode) { sharedMode = false; Log.d(TAG, "присланный рилс досмотрен, дальше — лента") }
                 countVideo(app, "индекс $lastIndex→$from")
