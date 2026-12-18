@@ -103,6 +103,9 @@ fun SettingsScreen(store: FeedStore, pcOnline: Boolean) {
         }
         Spacer(Modifier.height(12.dp))
 
+        CallSettingsCard()
+        Spacer(Modifier.height(12.dp))
+
         Card {
             CardTitle(tr("Мини-Claude на ПК", "Mini-Claude on PC"))
             Muted(if (pcOnline) tr("Сейчас на связи ✅", "Connected ✅") else tr("Сейчас офлайн", "Offline"))

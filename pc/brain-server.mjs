@@ -8,6 +8,7 @@ import { join, basename, dirname } from "node:path";
 import { tmpdir, homedir, networkInterfaces } from "node:os";
 import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { initCalls, handleCall } from "./calls.mjs";
 
 const HOST = process.env.BRAIN_HOST || "127.0.0.1";
 const PORT = Number(process.env.BRAIN_PORT || 8787);
@@ -263,9 +264,10 @@ async function chat(body) {
 
 function readJson(req) {
   return new Promise((resolve, reject) => {
-    let raw = "";
-    req.on("data", (d) => { raw += d; if (raw.length > 200_000) req.destroy(); });
-    req.on("end", () => { try { resolve(JSON.parse(raw || "{}")); } catch (e) { reject(e); } });
+    // куски склеиваем как байты: русская буква может разрезаться между кусками
+    const parts = []; let size = 0;
+    req.on("data", (d) => { parts.push(d); size += d.length; if (size > 1_000_000) req.destroy(); });
+    req.on("end", () => { try { resolve(JSON.parse(Buffer.concat(parts).toString("utf8") || "{}")); } catch (e) { reject(e); } });
     req.on("error", reject);
   });
 }
@@ -479,6 +481,7 @@ const isLocal = (req) => ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.s
 async function handle(req, res) {
   const send = (code, obj) => { res.writeHead(code, { "Content-Type": "application/json; charset=utf-8" }); res.end(JSON.stringify(obj)); };
   if (!isLocal(req) && req.headers["x-token"] !== TOKEN) return send(401, { error: "bad token" });
+  if (req.url.startsWith("/call/") && await handleCall(req, res, send)) return; // голосовые звонки (calls.mjs)
   if (req.method === "GET" && req.url === "/ping") return send(200, { ok: true, name: "mini-claude" });
   if (req.method === "GET" && req.url === "/status") return send(200, pcStatus());
   if (req.method === "GET" && req.url === "/phone/commands") return send(200, { commands: takePhoneCommands() });
@@ -513,6 +516,14 @@ async function handle(req, res) {
   try { send(200, await handler(await readJson(req))); }
   catch (e) { console.error(`[${req.url}] error`, e.message); send(500, { error: e.message }); }
 }
+initCalls({
+  CLAUDE_BIN, PROJECTS, SANDBOX, sessionCwd, listProjects, readJson,
+  // звонил пользователь из проекта → чат этого проекта на телефоне продолжит разговор из звонка
+  onUserCallEnded(cwd, sid) {
+    phoneSessions[cwd] = sid;
+    try { writeFileSync(PHONE_SESSIONS_FILE, JSON.stringify(phoneSessions)); } catch {}
+  },
+});
 const server = http.createServer(handle);
 
 // Если «мозг» уже запущен (например, отдельно через start-brain.cmd) — не падаем, работаем с ним.

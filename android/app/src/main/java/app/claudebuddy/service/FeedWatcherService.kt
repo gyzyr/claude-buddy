@@ -67,6 +67,7 @@ class FeedWatcherService : AccessibilityService() {
             onExit = ::leaveFeed,
         )
         scope.launch { tickLoop() }
+        app.claudebuddy.call.CallManager.startPolling(applicationContext) // ждём звонков от Claude
         Log.i(TAG, "connected")
     }
 
@@ -288,6 +289,7 @@ class FeedWatcherService : AccessibilityService() {
         if (::barrier.isInitialized) barrier.dismiss()
         if (::bubble.isInitialized) bubble.hide()
         scope.cancel()
+        app.claudebuddy.call.CallManager.stopPolling()
         super.onDestroy()
     }
 

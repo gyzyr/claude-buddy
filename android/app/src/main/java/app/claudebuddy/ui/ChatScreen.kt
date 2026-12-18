@@ -72,6 +72,7 @@ fun ChatScreen(store: FeedStore, chat: ChatStore, pcOnline: Boolean) {
     var input by remember { mutableStateOf("") }
     var sending by remember { mutableStateOf(false) }
     var projects by remember { mutableStateOf<List<String>>(emptyList()) }
+    var callDialog by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val list = rememberLazyListState()
     val client = PcClient(settings.brainUrl, settings.brainToken)
@@ -138,6 +139,8 @@ fun ChatScreen(store: FeedStore, chat: ChatStore, pcOnline: Boolean) {
     }
     LaunchedEffect(channel, messages.size, busy) { if (messages.isNotEmpty()) list.animateScrollToItem(messages.size - 1 + if (busy) 1 else 0) }
 
+    if (callDialog) CallClaudeDialog(projects, onDismiss = { callDialog = false })
+
     Column(Modifier.fillMaxSize().imePadding()) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Mascot(if (busy) Mood.THINKING else Mood.HAPPY, size = 48.dp, activity = if (busy) Activity.CODING else Activity.IDLE)
@@ -150,6 +153,8 @@ fun ChatScreen(store: FeedStore, chat: ChatStore, pcOnline: Boolean) {
                     else -> tr("в проекте «$channel»", "in project “$channel”")
                 })
             }
+            // голосовой звонок Claude (выбор проекта — в диалоге)
+            TextButton(onClick = { callDialog = true }, enabled = pcOnline) { Text("📞", fontSize = 20.sp) }
             if (messages.isNotEmpty() && !working)
                 TextButton(onClick = { chat.clear(channel) }) { Text(if (channel == "") tr("Очистить", "Clear") else tr("Новый разговор", "New chat"), color = Ink.copy(alpha = 0.6f)) }
         }

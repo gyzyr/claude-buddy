@@ -2,6 +2,7 @@ package app.claudebuddy.data
 
 import app.claudebuddy.ui.tr
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -9,6 +10,14 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 data class PcProject(val name: String, val sessions: Int)
+
+/** Звонок от Claude: [from] — claude (Claude Code сам), user (звоню я), test (тестовый). */
+data class CallInfo(val id: String, val reason: String, val message: String, val project: String?, val from: String) {
+    companion object {
+        fun from(j: JSONObject) = CallInfo(j.optString("id"), j.optString("reason"), j.optString("message"),
+            j.optString("project").takeIf { it.isNotBlank() && it != "null" }, j.optString("from", "claude"))
+    }
+}
 
 /** Что делает мини-Claude на ПК. [activity]: coding / alert / idle. */
 data class PcStatus(
@@ -33,16 +42,17 @@ class PcClient(private val baseUrl: String, private val token: String) {
             try { return requestAt(u, path, body, readTimeout).also { lastGood = u } }
             catch (e: java.io.IOException) {
                 // не достучались — пробуем следующий адрес; медленный ответ уже дошедшего ПК не повторяем
-                val noConnect = e is java.net.ConnectException || e is java.net.NoRouteToHostException ||
-                    e is java.net.UnknownHostException ||
-                    (e is java.net.SocketTimeoutException && e.message?.contains("connect", ignoreCase = true) == true)
-                if (!noConnect) throw e
+                if (!noConnect(e)) throw e
                 last = e
                 if (lastGood == u) lastGood = null
             }
         }
         throw last ?: java.io.IOException("ПК недоступен")
     }
+
+    private fun noConnect(e: java.io.IOException) = e is java.net.ConnectException || e is java.net.NoRouteToHostException ||
+        e is java.net.UnknownHostException ||
+        (e is java.net.SocketTimeoutException && e.message?.contains("connect", ignoreCase = true) == true)
 
     private suspend fun requestAt(base: String, path: String, body: JSONObject?, readTimeout: Int): JSONObject =
         withContext(Dispatchers.IO) {
@@ -117,6 +127,76 @@ class PcClient(private val baseUrl: String, private val token: String) {
             "done" -> true to j.optString("reply")
             else -> false to j.optString("reply", "ошибка")
         }
+    }
+
+    // ---------- Голосовые звонки (pc/calls.mjs) ----------
+
+    /** Ждёт входящего звонка до ~25 с (ПК держит запрос открытым). null — звонка нет. */
+    suspend fun callWait(): CallInfo? =
+        request("/call/wait", readTimeout = 40_000).optJSONObject("call")?.let { CallInfo.from(it) }
+
+    /** Начать звонок: from = "user" (звоню я, сразу разговор) или "test" (ПК позвонит телефону). */
+    suspend fun callStart(from: String, project: String?, reason: String, message: String, lang: String, chats: JSONArray? = null): JSONObject =
+        request("/call/start", JSONObject().put("from", from).put("project", project ?: JSONObject.NULL)
+            .put("reason", reason).put("message", message).put("lang", lang).put("chats", chats ?: JSONArray()))
+
+    /** Ответили; [chats] — чаты приложения, чтобы Claude в разговоре мог в них заглянуть. */
+    suspend fun callAnswer(id: String, chats: JSONArray? = null) { request("/call/answer", JSONObject().put("id", id).put("chats", chats ?: JSONArray())) }
+    suspend fun callDecline(id: String, reason: String) { request("/call/decline", JSONObject().put("id", id).put("reason", reason)) }
+    suspend fun callConfirm(id: String, text: String) { request("/call/confirm", JSONObject().put("id", id).put("text", text)) }
+
+    /** Фраза → mp3 нейроголосом Microsoft на ПК; null — недоступно (тогда озвучит телефон). */
+    suspend fun callTts(text: String, lang: String, gender: String, rate: Float): ByteArray? = withContext(Dispatchers.IO) {
+        val body = JSONObject().put("text", text).put("lang", lang).put("gender", gender).put("rate", rate.toDouble())
+            .toString().toByteArray(Charsets.UTF_8)
+        for (base in listOfNotNull(lastGood, baseUrl.trimEnd('/'), LOCAL).distinct()) {
+            val c = (URL("$base/call/tts").openConnection() as HttpURLConnection).apply {
+                connectTimeout = 2_500; readTimeout = 15_000
+                requestMethod = "POST"; doOutput = true
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                if (token.isNotBlank()) setRequestProperty("X-Token", token.trim())
+            }
+            try {
+                c.outputStream.use { it.write(body) }
+                if (c.responseCode != 200) return@withContext null
+                lastGood = base
+                return@withContext c.inputStream.use { it.readBytes() }
+            } catch (e: java.io.IOException) { if (!noConnect(e)) return@withContext null }
+            finally { c.disconnect() }
+        }
+        null
+    }
+
+    /** Завершить звонок; ПК подведёт итог (что решили и что дальше). */
+    suspend fun callEnd(id: String): String = request("/call/end", JSONObject().put("id", id), readTimeout = 120_000).optString("summary")
+
+    /**
+     * Сказать Claude [text]; ответ приходит потоком событий: {"s": предложение}, {"chat": код/ссылки}, {"confirm": что}, {"done": true}.
+     * Отмена корутины обрывает соединение — ПК перестаёт думать.
+     */
+    suspend fun callSay(id: String, text: String, lang: String, onEvent: suspend (JSONObject) -> Unit) = withContext(Dispatchers.IO) {
+        val body = JSONObject().put("id", id).put("text", text).put("lang", lang).toString().toByteArray(Charsets.UTF_8)
+        var last: Exception? = null
+        for (base in listOfNotNull(lastGood, baseUrl.trimEnd('/'), LOCAL).distinct()) {
+            val c = (URL("$base/call/say").openConnection() as HttpURLConnection).apply {
+                connectTimeout = 2_500; readTimeout = 200_000
+                requestMethod = "POST"; doOutput = true
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                if (token.isNotBlank()) setRequestProperty("X-Token", token.trim())
+            }
+            val hook = coroutineContext[kotlinx.coroutines.Job]?.invokeOnCompletion { runCatching { c.disconnect() } }
+            try {
+                try { c.outputStream.use { it.write(body) } }
+                catch (e: java.io.IOException) { if (noConnect(e)) { last = e; if (lastGood == base) lastGood = null; continue }; throw e }
+                if (c.responseCode != 200) error("HTTP ${c.responseCode}")
+                lastGood = base
+                c.inputStream.bufferedReader(Charsets.UTF_8).useLines { lines ->
+                    for (l in lines) { coroutineContext.ensureActive(); if (l.isNotBlank()) onEvent(JSONObject(l)) }
+                }
+                return@withContext
+            } finally { hook?.dispose(); c.disconnect() }
+        }
+        throw last ?: java.io.IOException("ПК недоступен")
     }
 
     companion object {
