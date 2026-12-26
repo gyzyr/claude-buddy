@@ -105,7 +105,6 @@ object CallManager {
             noteMissed(ctx, call, refuse)
             return
         }
-        if (call.from == "claude") CallPrefs.noteCall(ctx)
         ringing.value = call
         showIncoming(ctx, call)
         timeoutJob?.cancel()
@@ -228,16 +227,23 @@ object CallManager {
         noteMissed(ctx, call, reason)
     }
 
+    /** Канал без звука и вибрации: «Claude хотел позвонить» в тихое время. */
+    private fun quietChannel(ctx: Context): String {
+        val id = "claude_call_quiet_v1"
+        ctx.getSystemService(NotificationManager::class.java).createNotificationChannel(
+            android.app.NotificationChannel(id, tr("Звонки в тихое время", "Calls during quiet time"), NotificationManager.IMPORTANCE_LOW))
+        return id
+    }
+
     private fun noteMissed(ctx: Context, call: CallInfo, reason: String) {
         if (call.from == "test") return
         val why = when (reason) {
             "declined" -> tr("ты отклонил звонок", "you declined the call")
-            "quiet" -> tr("тихие часы — не стал звонить", "quiet hours — didn't ring")
-            "limit" -> tr("лимит звонков на сегодня — не стал звонить", "daily call limit — didn't ring")
+            "quiet" -> tr("тихое время — не стал звонить", "quiet time — didn't ring")
             "disabled" -> tr("звонки выключены — не стал звонить", "calls are off — didn't ring")
             else -> tr("ты не ответил", "you didn't answer")
         }
-        val text = "📞 " + tr("Claude звонил: ", "Claude called: ") + call.reason + " ($why)" +
+        val text = "📞 " + (if (reason == "quiet" || reason == "disabled") tr("Claude хотел позвонить: ", "Claude wanted to call: ") else tr("Claude звонил: ", "Claude called: ")) + call.reason + " ($why)" +
             (if (call.message.isNotBlank()) "\n\n" + call.message else "")
         ChatStore.get(ctx).add(ChatMessage("assistant", text, System.currentTimeMillis(), channel = call.project ?: ""))
         if (ctx.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
@@ -245,8 +251,13 @@ object CallManager {
         val open = PendingIntent.getActivity(ctx, 14, Intent(ctx, app.claudebuddy.ui.MainActivity::class.java).putExtra("tab", "chat"),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         ctx.getSystemService(NotificationManager::class.java).notify(NOTIF_MISSED,
-            Notification.Builder(ctx, CH_MISSED).setSmallIcon(R.drawable.ic_mascot)
-                .setContentTitle(tr("Пропущенный звонок от Claude", "Missed call from Claude"))
+            Notification.Builder(ctx, if (reason == "quiet" || reason == "disabled") quietChannel(ctx) else CH_MISSED).setSmallIcon(R.drawable.ic_mascot)
+                .setContentTitle(when (reason) {
+                    "quiet" -> tr("Claude хотел позвонить — тихое время", "Claude wanted to call — quiet time")
+                    "disabled" -> tr("Claude хотел позвонить — звонки выключены", "Claude wanted to call — calls are off")
+                    "declined" -> tr("Ты отклонил звонок Claude", "You declined Claude's call")
+                    else -> tr("Пропущенный звонок от Claude", "Missed call from Claude")
+                })
                 .setContentText(call.reason).setStyle(Notification.BigTextStyle().bigText(call.reason + "\n" + call.message))
                 .setContentIntent(open).setAutoCancel(true).build())
     }

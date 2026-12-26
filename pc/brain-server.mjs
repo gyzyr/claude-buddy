@@ -10,6 +10,8 @@ import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { initCalls, handleCall } from "./calls.mjs";
 
+// Свои запуски `claude -p` (чаты телефона, разговор в звонке) не должны сами звонить на телефон (см. call-hook.mjs)
+process.env.CLAUDE_BUDDY_NO_CALL = "1";
 const HOST = process.env.BRAIN_HOST || "127.0.0.1";
 const PORT = Number(process.env.BRAIN_PORT || 8787);
 // Секрет для запросов по сети (Tailscale). Локальные запросы (кабель/adb, сам ПК) — без него.

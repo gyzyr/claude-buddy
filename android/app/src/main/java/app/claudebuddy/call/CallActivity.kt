@@ -141,7 +141,6 @@ class CallActivity : ComponentActivity() {
     private var player: MediaPlayer? = null
     private var playDone: CompletableDeferred<Unit>? = null
     private var ttsDone: CompletableDeferred<Unit>? = null
-    private var neuralFails = 0
     private val handler = Handler(Looper.getMainLooper())
     private val silence = Runnable { runCatching { recognizer?.stopListening() } }
     private val am by lazy { getSystemService(AudioManager::class.java) }
@@ -354,7 +353,7 @@ class CallActivity : ComponentActivity() {
         turnJob = lifecycleScope.launch {
             val slow = launch { delay(3_000); if (!gotSentence && !interrupted) speak(filler()) }
             try {
-                CallManager.client(this@CallActivity).callSay(call.id, text, cfg.lang) { ev -> withContext(Dispatchers.Main) { onEvent(ev) } }
+                CallManager.client(this@CallActivity).callSay(call.id, text, cfg.lang, org.json.JSONObject().put("gender", cfg.gender).put("rate", cfg.rate.toDouble()).put("neural", cfg.neural).put("voice", cfg.ttsVoice)) { ev -> withContext(Dispatchers.Main) { onEvent(ev) } }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 lines.add(Line("system", tr("Нет связи с ПК: ", "No connection to the PC: ") + (e.message ?: "")))
@@ -389,16 +388,22 @@ class CallActivity : ComponentActivity() {
         pending++
         phase = Phase.SPEAKING
         val gen = speechGen
-        val audio = if (cfg.neural && neuralFails < 3) lifecycleScope.async(Dispatchers.IO) { fetchAudio(text) } else null
+        val audio = if (cfg.neural) lifecycleScope.async(Dispatchers.IO) { fetchAudio(text) } else null
         speech.trySend(Utterance(text, gen, audio))
     }
 
-    /** mp3 нейроголоса с ПК во временный файл. */
+    private fun isWav(b: ByteArray) = b.size > 4 && b[0] == 'R'.code.toByte() && b[1] == 'I'.code.toByte() && b[2] == 'F'.code.toByte() && b[3] == 'F'.code.toByte()
+
+    /** Аудио голоса ПК (wav Silero или mp3 Microsoft) во временный файл. */
     private suspend fun fetchAudio(text: String): java.io.File? {
-        val bytes = runCatching { CallManager.client(this).callTts(text, cfg.lang, cfg.gender, cfg.rate) }.getOrNull()
-        if (bytes == null || bytes.isEmpty()) { neuralFails++; return null }
-        neuralFails = 0
-        return java.io.File.createTempFile("say", ".mp3", cacheDir).apply { writeBytes(bytes) }
+        // две попытки; голос телефона — только для фразы, которую ПК так и не смог озвучить
+        var bytes: ByteArray? = null
+        for (i in 0 until 2) {
+            bytes = runCatching { CallManager.client(this).callTts(text, cfg.lang, cfg.gender, cfg.rate, cfg.ttsVoice) }.getOrNull()
+            if (bytes != null && bytes.isNotEmpty()) break
+        }
+        if (bytes == null || bytes.isEmpty()) return null
+        return java.io.File.createTempFile("say", if (isWav(bytes)) ".wav" else ".mp3", cacheDir).apply { writeBytes(bytes) }
     }
 
     /** Играет фразы по одной, по порядку. Перебили — старые фразы ([speechGen]) пропускаются. */

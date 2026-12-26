@@ -146,12 +146,12 @@ class PcClient(private val baseUrl: String, private val token: String) {
     suspend fun callConfirm(id: String, text: String) { request("/call/confirm", JSONObject().put("id", id).put("text", text)) }
 
     /** Фраза → mp3 нейроголосом Microsoft на ПК; null — недоступно (тогда озвучит телефон). */
-    suspend fun callTts(text: String, lang: String, gender: String, rate: Float): ByteArray? = withContext(Dispatchers.IO) {
-        val body = JSONObject().put("text", text).put("lang", lang).put("gender", gender).put("rate", rate.toDouble())
+    suspend fun callTts(text: String, lang: String, gender: String, rate: Float, voice: String = ""): ByteArray? = withContext(Dispatchers.IO) {
+        val body = JSONObject().put("text", text).put("lang", lang).put("gender", gender).put("rate", rate.toDouble()).put("voice", voice)
             .toString().toByteArray(Charsets.UTF_8)
         for (base in listOfNotNull(lastGood, baseUrl.trimEnd('/'), LOCAL).distinct()) {
             val c = (URL("$base/call/tts").openConnection() as HttpURLConnection).apply {
-                connectTimeout = 2_500; readTimeout = 15_000
+                connectTimeout = 2_500; readTimeout = 30_000
                 requestMethod = "POST"; doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 if (token.isNotBlank()) setRequestProperty("X-Token", token.trim())
@@ -174,8 +174,11 @@ class PcClient(private val baseUrl: String, private val token: String) {
      * Сказать Claude [text]; ответ приходит потоком событий: {"s": предложение}, {"chat": код/ссылки}, {"confirm": что}, {"done": true}.
      * Отмена корутины обрывает соединение — ПК перестаёт думать.
      */
-    suspend fun callSay(id: String, text: String, lang: String, onEvent: suspend (JSONObject) -> Unit) = withContext(Dispatchers.IO) {
-        val body = JSONObject().put("id", id).put("text", text).put("lang", lang).toString().toByteArray(Charsets.UTF_8)
+    /** [voice] — голос звонка (gender, rate, neural): ПК начинает озвучивать фразы сразу, как Claude их пишет. */
+    suspend fun callSay(id: String, text: String, lang: String, voice: JSONObject? = null, onEvent: suspend (JSONObject) -> Unit) = withContext(Dispatchers.IO) {
+        val body = JSONObject().put("id", id).put("text", text).put("lang", lang).also { b ->
+            voice?.keys()?.forEach { k -> b.put(k, voice.get(k)) }
+        }.toString().toByteArray(Charsets.UTF_8)
         var last: Exception? = null
         for (base in listOfNotNull(lastGood, baseUrl.trimEnd('/'), LOCAL).distinct()) {
             val c = (URL("$base/call/say").openConnection() as HttpURLConnection).apply {

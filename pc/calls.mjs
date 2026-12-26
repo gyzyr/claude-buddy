@@ -23,35 +23,94 @@ const VOICES = {
   en: { f: "en-US-AvaNeural", m: "en-US-AndrewNeural" },
   he: { f: "he-IL-HilaNeural", m: "he-IL-AvriNeural" },
 };
-let tts = null, ttsSeq = 0;
-const ttsWait = new Map();
-function ttsProc() {
-  if (tts && tts.exitCode === null) return tts;
-  tts = spawn(process.env.PYTHON || "python", ["-X", "utf8", TTS_PY], { windowsHide: true });
-  let buf = "";
-  tts.stdout.on("data", (d) => {
-    buf += d;
-    let i;
-    while ((i = buf.indexOf("\n")) >= 0) {
-      const line = buf.slice(0, i); buf = buf.slice(i + 1);
-      try { const j = JSON.parse(line); ttsWait.get(j.id)?.(j); ttsWait.delete(j.id); } catch {}
-    }
+let ttsPort = null, ttsStarting = null, ttsChild = null;
+/** Запустить помощника озвучки (если ещё не запущен) и узнать его порт. */
+function ttsReady() {
+  if (ttsPort && ttsChild && ttsChild.exitCode === null) return Promise.resolve(ttsPort);
+  if (ttsStarting) return ttsStarting;
+  ttsStarting = new Promise((resolve) => {
+    const child = spawn(process.env.PYTHON || "python", ["-X", "utf8", "-W", "ignore", TTS_PY], { windowsHide: true });
+    ttsChild = child;
+    let out = "";
+    const done = (port) => { ttsStarting = null; ttsPort = port; resolve(port); };
+    const t = setTimeout(() => { console.log("[tts] помощник не запустился"); done(null); }, 15_000);
+    child.stdout.on("data", (d) => {
+      out += d;
+      const m = out.match(/PORT (\d+)/);
+      if (m && !ttsPort) { clearTimeout(t); done(Number(m[1])); }
+    });
+    child.stderr.on("data", (d) => console.log("[tts]", String(d).trim().slice(0, 200)));
+    child.on("exit", () => { if (ttsChild === child) { ttsPort = null; ttsChild = null; } });
+    child.on("error", (e) => { clearTimeout(t); console.log("[tts] не запускается:", e.message); done(null); });
   });
-  tts.stderr.on("data", (d) => console.log("[tts]", String(d).trim().slice(0, 200)));
-  tts.on("exit", () => { for (const w of ttsWait.values()) w({ ok: false, error: "tts exited" }); ttsWait.clear(); });
-  tts.on("error", (e) => console.log("[tts] не запускается:", e.message));
-  return tts;
+  return ttsStarting;
 }
-function synth(text, lang, gender, rate) {
-  const voice = (VOICES[lang] || VOICES.ru)[gender === "m" ? "m" : "f"];
+ttsReady(); // заранее: первый звонок не ждёт запуска Python
+
+// по одной фразе и по порядку: сервис Microsoft тормозит при параллельных запросах, а по одной — ~1 с
+let ttsBusy = 0;
+const ttsQueue = [];
+async function ttsSlot() {
+  if (ttsBusy < 1) { ttsBusy++; return; }
+  await new Promise((r) => ttsQueue.push(r));
+}
+function ttsFree() { const next = ttsQueue.shift(); if (next) next(); else ttsBusy--; }
+
+async function synthNow(text, voice, rate) {
+  await ttsSlot();
+  try { return await synthOnce(text, voice, rate); } finally { ttsFree(); }
+}
+
+async function synthOnce(text, voice, rate) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const port = await ttsReady();
+    if (!port) return null;
+    try {
+      const r = await fetch(`http://127.0.0.1:${port}/tts`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text, voice, rate }), signal: AbortSignal.timeout(25_000),
+      });
+      if (r.ok) return Buffer.from(await r.arrayBuffer());
+      console.log("[tts] не вышло:", (await r.text()).slice(0, 150));
+      return null;
+    } catch (e) {
+      console.log("[tts] помощник не ответил:", e.message);
+      if (ttsChild) ttsChild.kill(); // перезапустим и попробуем ещё раз
+      ttsPort = null;
+    }
+  }
+  return null;
+}
+
+// Готовые и готовящиеся фразы: озвучка начинается, как только Claude написал фразу,
+// телефон потом просто забирает готовый mp3.
+const ttsCache = new Map(); // key → { p: Promise<Buffer|null>, at }
+const SILERO_MALE = new Set(["aidar", "eugene"]);
+/** Голос: Silero (локально) — только для русского; иначе Microsoft того же пола. */
+function pickVoice(lang, gender, wanted) {
+  const w = String(wanted || "");
+  if (w.startsWith("silero:")) {
+    if ((lang || "ru") === "ru") return w;
+    gender = SILERO_MALE.has(w.slice(7)) ? "m" : "f";
+  } else if (/^[a-z]{2}-[A-Z]{2}-\w+Neural$/.test(w) && w.slice(0, 2) === (VOICES[lang] ? lang : "ru")) return w;
+  else if (!w && (lang || "ru") === "ru") return gender === "f" ? "silero:xenia" : "silero:eugene";
+  return (VOICES[lang] || VOICES.ru)[gender === "f" ? "f" : "m"];
+}
+function synth(text, lang, gender, rate, wanted) {
+  const voice = pickVoice(lang, gender, wanted);
   const pct = Math.round((Math.min(2, Math.max(0.5, Number(rate) || 1)) - 1) * 100);
-  const id = ++ttsSeq;
-  return new Promise((resolve) => {
-    const t = setTimeout(() => { ttsWait.delete(id); resolve(null); }, 12_000);
-    ttsWait.set(id, (j) => { clearTimeout(t); if (!j.ok) console.log("[tts] не вышло:", String(j.error).slice(0, 120)); resolve(j.ok ? Buffer.from(j.b64, "base64") : null); });
-    try { ttsProc().stdin.write(JSON.stringify({ id, text: text.slice(0, 1000), voice, rate: (pct >= 0 ? "+" : "") + pct + "%" }) + "\n"); }
-    catch { clearTimeout(t); ttsWait.delete(id); resolve(null); }
-  });
+  const r = (pct >= 0 ? "+" : "") + pct + "%";
+  const t = String(text).slice(0, 1000);
+  const key = `${voice}|${r}|${t}`;
+  const now = Date.now();
+  for (const [k, v] of ttsCache) if (now - v.at > 5 * 60_000) ttsCache.delete(k);
+  let e = ttsCache.get(key);
+  if (!e) {
+    e = { at: now, p: synthNow(t, voice, r) };
+    e.p.then((b) => { if (!b) ttsCache.delete(key); });
+    ttsCache.set(key, e);
+  }
+  return e.p;
 }
 
 let D = null; // зависимости из brain-server: CLAUDE_BIN, PROJECTS, SANDBOX, sessionCwd, listProjects, readJson, onUserCallEnded
@@ -59,8 +118,6 @@ export function initCalls(deps) { D = deps; }
 
 const calls = new Map();          // id → звонок
 const phoneWaiters = new Set();   // открытые GET /call/wait от телефона
-let lastRefusedAt = 0;            // когда пользователь не ответил/отклонил — Claude не перезванивает сразу
-const COOLDOWN_MS = 10 * 60_000;
 
 const LANG_NAME = { ru: "русском", en: "английском (English)", he: "иврите (עברית)" };
 
@@ -100,7 +157,6 @@ function wakePhone() {
 function expireRinging() {
   for (const c of calls.values()) if (c.status === "ringing" && Date.now() - c.createdAt > 45_000) {
     c.status = "missed"; c.refuse = "missed";
-    if (c.from === "claude") lastRefusedAt = Date.now();
     console.log(`[call] ${c.id}: телефон не ответил за 45 с`);
   }
 }
@@ -111,15 +167,15 @@ function startCall(b) {
   for (const [k, c] of calls) if (Date.now() - c.createdAt > 6 * 3600_000) calls.delete(k);
   const from = ["claude", "user", "test"].includes(b.from) ? b.from : "claude";
   if (activeCall()) return { status: "busy", text: "Сейчас уже идёт другой звонок." };
-  if (from === "claude" && Date.now() - lastRefusedAt < COOLDOWN_MS)
-    return { status: "cooldown", text: "Пользователь недавно не ответил или отклонил звонок — не перезваниваем сразу." };
 
   // проект: от Claude Code — его папка; от пользователя — выбранный в приложении
   let cwd = b.cwd ? String(b.cwd) : null, project = null;
   if (!cwd && b.project) cwd = D.listProjects().find((p) => p.name === b.project)?.cwd || null;
   if (cwd && !existsSync(cwd)) cwd = null;
   if (cwd) project = basename(cwd);
-  const sid = from === "claude" && cwd ? newestSession(cwd) : (from === "user" && cwd ? newestSession(cwd) : null);
+  // сессия, из которой звонят (hook передаёт её id), иначе — самая свежая в этой папке
+  const given = /^[0-9a-f-]{36}$/i.test(String(b.sessionId || "")) ? String(b.sessionId) : null;
+  const sid = given || (cwd ? newestSession(cwd) : null);
 
   const id = randomBytes(6).toString("hex");
   const c = {
@@ -162,7 +218,7 @@ function voicePrompt(c) {
   return `Сейчас ты разговариваешь с пользователем ГОЛОСОМ по телефону (приложение Claude Buddy): твои слова озвучивает синтезатор речи.
 ${who}
 Правила звонка:
-- Отвечай на ${LANG_NAME[c.lang]} языке, коротко: 1–3 простых разговорных предложения. Без markdown, списков, заголовков и эмодзи.
+- Отвечай на ${LANG_NAME[c.lang]} языке, коротко: 1–3 простых разговорных предложения. Без markdown, списков, заголовков и эмодзи.${c.lang === "ru" ? " Тебя озвучивает русский синтезатор: английские названия пиши русскими буквами (StudyCrew → Стади Крю, GitHub → Гитхаб), числа и даты — словами." : ""}
 - Никогда не произноси код, пути к файлам, ссылки и команды. Если они нужны — помести их в блок [[CHAT]]…[[/CHAT]] (он уйдёт текстом в чат), а вслух скажи, что отправил в чат.
 - Во время звонка ничего не меняй и не запускай: только обсуждай и при необходимости читай файлы. Договорённости выполнятся после звонка.
 - Удаление файлов, публикация, git push, оплата голосом НЕ подтверждаются. Если на такое нужно согласие — добавь отдельной строкой [[CONFIRM: что именно]], у пользователя появится кнопка. Подтверждено только то, что он нажал.
@@ -177,10 +233,18 @@ async function say(req, res, b) {
   const text = String(b.text || "").trim().slice(0, 4000);
   if (!text) { res.writeHead(400); return res.end(); }
   if (b.lang && LANG_NAME[b.lang]) c.lang = b.lang;
+  if (b.gender) c.voice = { gender: b.gender, rate: b.rate, neural: b.neural !== false, id: b.voice };
+  // «Секунду, смотрю» телефон говорит, если Claude думает дольше 3 с — пусть будет готово заранее
+  const FILLER = { ru: "Секунду, смотрю.", en: "One second, let me look.", he: "רגע, אני בודק." };
+  if (c.voice?.neural) synth(FILLER[c.lang] || FILLER.ru, c.lang, c.voice.gender, c.voice.rate, c.voice.id);
   c.transcript.push({ who: "user", text });
 
   res.writeHead(200, { "Content-Type": "application/x-ndjson; charset=utf-8", "Cache-Control": "no-cache" });
-  const emit = (o) => { if (!res.writableEnded) res.write(JSON.stringify(o) + "\n"); };
+  const emit = (o) => {
+    // фразу начинаем озвучивать сразу — к запросу телефона mp3 уже готов
+    if (o.s && c.voice?.neural) synth(o.s, c.lang, c.voice.gender, c.voice.rate, c.voice.id);
+    if (!res.writableEnded) res.write(JSON.stringify(o) + "\n");
+  };
 
   const run = (resumeArgs, prompt) => new Promise((resolve) => {
     const args = ["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
@@ -300,9 +364,9 @@ function resultFor(c) {
       `Звонок состоялся. Итог:\n${c.summary || "(итог не получился)"}\n\n` +
       (c.confirmed.length ? `Подтверждено пользователем кнопкой: ${c.confirmed.join("; ")}\n\n` : "Опасные действия (удаление, публикация, push, оплата) кнопкой НЕ подтверждены.\n\n") +
       `Разговор:\n${conv}\n\nПродолжай работу по этим решениям.` };
-    case "missed": return { done: true, status: "missed", text: "Пользователь не ответил на звонок. Твоё сообщение показано ему текстом в чате. Не звони снова в ближайшие 10 минут — продолжай сам или жди ответа в терминале." };
+    case "missed": return { done: true, status: "missed", text: "Пользователь не ответил на звонок. Твоё сообщение показано ему текстом в чате. Продолжай то, что можешь сделать сам, а решение жди в терминале; перезвони, только если появится что-то новое и важное." };
     case "declined": return { done: true, status: "declined", text: "Пользователь отклонил звонок. Сообщение показано ему текстом в чате. Не перезванивай сразу." };
-    default: return { done: true, status: c.status, text: `Звонок не состоялся (${c.refuse || c.status}): у пользователя ${c.refuse === "quiet" ? "тихие часы" : c.refuse === "limit" ? "исчерпан лимит звонков на сегодня" : "звонки выключены"}. Сообщение показано текстом в чате.` };
+    default: return { done: true, status: c.status, text: `Звонок не состоялся (${c.refuse || c.status}): у пользователя ${c.refuse === "quiet" ? "тихое время" : "звонки выключены"}. Сообщение показано текстом в чате.` };
   }
 }
 
@@ -341,9 +405,10 @@ export async function handleCall(req, res, send) {
   if (url === "/call/start") { send(200, startCall(b)); return true; }
   // фраза → mp3 нейроголосом (для разговора и кнопки «Прослушать» в настройках)
   if (url === "/call/tts") {
-    const audio = String(b.text || "").trim() ? await synth(String(b.text), b.lang, b.gender, b.rate) : null;
+    const audio = String(b.text || "").trim() ? await synth(String(b.text), b.lang, b.gender, b.rate, b.voice) : null;
     if (!audio) { send(503, { error: "нейроголос недоступен" }); return true; }
-    res.writeHead(200, { "Content-Type": "audio/mpeg", "Content-Length": audio.length });
+    const wav = audio.subarray(0, 4).toString("latin1") === "RIFF";
+    res.writeHead(200, { "Content-Type": wav ? "audio/wav" : "audio/mpeg", "Content-Length": audio.length });
     res.end(audio);
     return true;
   }
@@ -359,7 +424,6 @@ export async function handleCall(req, res, send) {
       const why = String(b.reason || "declined");
       c.status = why === "missed" ? "missed" : why === "declined" ? "declined" : "refused";
       c.refuse = why;
-      if (c.from === "claude" && (why === "missed" || why === "declined")) lastRefusedAt = Date.now();
       console.log(`[call] ${c.id}: ${why}`);
     }
     send(200, { ok: true });

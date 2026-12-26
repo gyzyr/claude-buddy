@@ -58,6 +58,7 @@ import app.claudebuddy.call.CallActivity
 import app.claudebuddy.call.CallConfig
 import app.claudebuddy.call.CallManager
 import app.claudebuddy.call.CallPrefs
+import app.claudebuddy.call.QuietSlot
 import kotlinx.coroutines.launch
 
 private fun Context.micOn() = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
@@ -117,18 +118,21 @@ fun CallSettingsCard() {
         if (!fsi) Muted(tr("Без этого разрешения звонок придёт обычным уведомлением с кнопками «Ответить» и «Отклонить».",
             "Without it, calls arrive as a regular notification with Answer and Decline buttons."), Modifier.padding(bottom = 4.dp))
 
-        // тихие часы и лимит
+        // тихое время по дням недели
         Spacer(Modifier.height(6.dp))
-        ToggleRow(tr("Тихие часы", "Quiet hours"), cfg.quietOn) { save(cfg.copy(quietOn = it)) }
-        if (cfg.quietOn) Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(tr("с", "from"), color = Ink); Stepper("%02d:00".format(cfg.quietFrom), { save(cfg.copy(quietFrom = (cfg.quietFrom + 23) % 24)) }, { save(cfg.copy(quietFrom = (cfg.quietFrom + 1) % 24)) })
-            Text(tr("до", "to"), color = Ink); Stepper("%02d:00".format(cfg.quietTo), { save(cfg.copy(quietTo = (cfg.quietTo + 23) % 24)) }, { save(cfg.copy(quietTo = (cfg.quietTo + 1) % 24)) })
+        ToggleRow(tr("Тихое время — Claude не звонит", "Quiet time — Claude won't call"), cfg.quietOn) { save(cfg.copy(quietOn = it)) }
+        if (cfg.quietOn) {
+            cfg.quiet.forEachIndexed { i, slot ->
+                QuietSlotRow(slot,
+                    onChange = { ns -> save(cfg.copy(quiet = cfg.quiet.toMutableList().also { it[i] = ns })) },
+                    onDelete = { save(cfg.copy(quiet = cfg.quiet.filterIndexed { j, _ -> j != i })) })
+            }
+            TextButton({ save(cfg.copy(quiet = cfg.quiet + QuietSlot((1..5).toSet(), 9 * 60, 15 * 60))) }) {
+                Text(tr("+ Добавить промежуток", "+ Add a time range"), color = Ink)
+            }
+            Muted(if (CallPrefs.inQuietHours(cfg)) tr("Сейчас тихое время: звонок от Claude придёт сообщением в чат.", "Quiet time now: a call from Claude arrives as a chat message.")
+                else tr("Сейчас звонить можно. Если промежуток идёт через полночь (23:00 → 08:00), утро относится к следующему дню.", "Calls are allowed now. A range past midnight (23:00 → 08:00) ends the next morning."))
         }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(tr("Не больше звонков в день:", "Max calls per day:"), color = Ink, modifier = Modifier.weight(1f))
-            Stepper("${cfg.perDay}", { save(cfg.copy(perDay = (cfg.perDay - 1).coerceAtLeast(1))) }, { save(cfg.copy(perDay = (cfg.perDay + 1).coerceAtMost(30))) })
-        }
-        Muted(tr("Сегодня звонков: ${CallPrefs.callsToday(ctx)}", "Calls today: ${CallPrefs.callsToday(ctx)}"))
 
         // язык и голос
         Spacer(Modifier.height(10.dp))
@@ -138,16 +142,31 @@ fun CallSettingsCard() {
                 Chip(label, cfg.lang == code) { save(cfg.copy(lang = code, voice = "")) }
             }
         }
-        ToggleRow(tr("Нейроголос Microsoft — звучит как живой (через ПК)", "Microsoft neural voice — sounds natural (via PC)"), cfg.neural) { save(cfg.copy(neural = it)) }
-        if (cfg.neural) {
-            val names = when (cfg.lang) { "en" -> "Ava" to "Andrew"; "he" -> "הילה" to "אברי"; else -> "Светлана" to "Дмитрий" }
-            Row(Modifier.padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Chip("♀ ${names.first}", cfg.gender == "f") { save(cfg.copy(gender = "f")) }
-                Chip("♂ ${names.second}", cfg.gender == "m") { save(cfg.copy(gender = "m")) }
-            }
-            Muted(tr("Текст ответа озвучивается на ПК сервисом Microsoft. Если ПК или интернет недоступны — заговорит голос телефона.",
-                "The reply text is voiced on the PC by a Microsoft service. If the PC or internet is unavailable, the phone voice takes over."), Modifier.padding(top = 4.dp))
+        // голос: Silero (локально на ПК, только русский), Microsoft (онлайн) или встроенный голос телефона
+        data class V(val id: String, val label: String, val g: String)
+        val pcVoices = when (cfg.lang) {
+            "en" -> listOf(V("en-US-AndrewNeural", "♂ Andrew", "m"), V("en-US-AvaNeural", "♀ Ava", "f"))
+            "he" -> listOf(V("he-IL-AvriNeural", "♂ אברי", "m"), V("he-IL-HilaNeural", "♀ הילה", "f"))
+            else -> listOf(V("silero:eugene", "♂ Евгений", "m"), V("silero:aidar", "♂ Айдар", "m"),
+                V("silero:xenia", "♀ Ксения", "f"), V("silero:baya", "♀ Бая", "f"),
+                V("ru-RU-DmitryNeural", "♂ Дмитрий (Microsoft)", "m"), V("ru-RU-SvetlanaNeural", "♀ Светлана (Microsoft)", "f"))
         }
+        Text(tr("Голос Claude", "Claude's voice"), color = Ink, modifier = Modifier.padding(top = 8.dp))
+        Column(Modifier.padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            pcVoices.chunked(2).forEach { row ->
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    row.forEach { v -> Chip(v.label, cfg.neural && (cfg.ttsVoice == v.id || (pcVoices.none { it.id == cfg.ttsVoice } && cfg.gender == v.g))) {
+                        save(cfg.copy(neural = true, ttsVoice = v.id, gender = v.g)) } }
+                }
+            }
+            Chip(tr("📱 Голос телефона", "📱 Phone voice"), !cfg.neural) { save(cfg.copy(neural = false)) }
+        }
+        if (cfg.neural) Muted(
+            if (cfg.lang == "ru" && cfg.ttsVoice.startsWith("silero:"))
+                tr("Голос Silero работает на ПК без интернета. Если ПК недоступен — заговорит голос телефона.", "Silero runs on the PC offline. If the PC is unavailable, the phone voice takes over.")
+            else tr("Голос Microsoft: текст ответа озвучивается онлайн-сервисом Microsoft. Если он недоступен — заговорит голос телефона.",
+                "Microsoft voice: the reply is voiced by an online Microsoft service. If it's unavailable, the phone voice takes over."),
+            Modifier.padding(top = 4.dp))
         if (!cfg.neural && langMissing) {
             Muted(tr("На телефоне нет голоса для этого языка. Скачай: Настройки → Система → Языки → Синтез речи → Google → Установить голосовые данные.",
                 "There's no voice for this language. Get it: Settings → System → Languages → Text-to-speech → Google → Install voice data."), Modifier.padding(top = 6.dp))
@@ -178,9 +197,9 @@ fun CallSettingsCard() {
                 val sample = when (cfg.lang) { "en" -> "Hi! This is how I'll sound on a call."; "he" -> "שלום! ככה אני אשמע בשיחה."; else -> "Привет! Вот так я буду звучать в звонке." }
                 if (cfg.neural) {
                     scope.launch {
-                        val bytes = runCatching { CallManager.client(ctx).callTts(sample, cfg.lang, cfg.gender, cfg.rate) }.getOrNull()
+                        val bytes = runCatching { CallManager.client(ctx).callTts(sample, cfg.lang, cfg.gender, cfg.rate, cfg.ttsVoice) }.getOrNull()
                         if (bytes == null) { Toast.makeText(ctx, tr("Нейроголос недоступен — ПК не отвечает", "Neural voice unavailable — the PC isn't responding"), Toast.LENGTH_SHORT).show(); return@launch }
-                        val f = java.io.File.createTempFile("sample", ".mp3", ctx.cacheDir).apply { writeBytes(bytes) }
+                        val f = java.io.File.createTempFile("sample", if (bytes.size > 4 && bytes[0] == 'R'.code.toByte() && bytes[1] == 'I'.code.toByte()) ".wav" else ".mp3", ctx.cacheDir).apply { writeBytes(bytes) }
                         android.media.MediaPlayer().apply {
                             setDataSource(f.path); setOnCompletionListener { it.release(); f.delete() }; prepare(); start()
                         }
@@ -267,3 +286,34 @@ fun CallClaudeDialog(projects: List<String>, onDismiss: () -> Unit) {
     )
 }
 
+/** Промежуток тихого времени: дни недели и время «с — до». */
+@Composable
+private fun QuietSlotRow(slot: QuietSlot, onChange: (QuietSlot) -> Unit, onDelete: () -> Unit) {
+    val ctx = LocalContext.current
+    val names = tr("Пн Вт Ср Чт Пт Сб Вс", "Mo Tu We Th Fr Sa Su").split(" ")
+    fun hm(m: Int) = "%02d:%02d".format(m / 60, m % 60)
+    fun pick(start: Int, set: (Int) -> Unit) =
+        android.app.TimePickerDialog(ctx, { _, h, mi -> set(h * 60 + mi) }, start / 60, start % 60, true).show()
+    Column(Modifier.fillMaxWidth().padding(vertical = 4.dp).clip(RoundedCornerShape(14.dp))
+        .border(1.dp, Color(0x22000000), RoundedCornerShape(14.dp)).padding(8.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            names.forEachIndexed { i, n ->
+                val d = i + 1
+                val on = d in slot.days
+                Box(Modifier.clip(RoundedCornerShape(10.dp)).background(if (on) Color(0xFFD97757) else Color(0x11000000))
+                    .clickable { onChange(slot.copy(days = if (on) slot.days - d else slot.days + d)) }
+                    .padding(horizontal = 7.dp, vertical = 5.dp)) {
+                    Text(n, color = if (on) Color.White else Ink, fontSize = 13.sp)
+                }
+            }
+        }
+        Row(Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            OutlinedButton({ pick(slot.from) { onChange(slot.copy(from = it)) } }, shape = RoundedCornerShape(12.dp)) { Text(hm(slot.from), color = Ink) }
+            Text(if (slot.to <= slot.from) "  →  " else "  —  ", color = Ink)
+            OutlinedButton({ pick(slot.to) { onChange(slot.copy(to = it)) } }, shape = RoundedCornerShape(12.dp)) { Text(hm(slot.to), color = Ink) }
+            Spacer(Modifier.weight(1f))
+            TextButton(onDelete) { Text("✕", color = Ink) }
+        }
+        if (slot.days.isEmpty()) Muted(tr("Выбери дни", "Pick days"))
+    }
+}
